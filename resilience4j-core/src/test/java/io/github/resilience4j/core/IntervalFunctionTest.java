@@ -27,6 +27,55 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IntervalFunctionTest {
 
     @Test
+    void shouldRejectInvalidMultipliersAtConstruction() {
+        for (double multiplier : new double[] { -1, 0, Double.NaN,
+            Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY }) {
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialBackoff(100, multiplier))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("multiplier");
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialBackoff(100, multiplier, 1000))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("multiplier");
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialRandomBackoff(100, multiplier, 0.5))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("multiplier");
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialRandomBackoff(100, multiplier, 0.5, 1000))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("multiplier");
+        }
+    }
+
+    @Test
+    void shouldRejectNonFiniteRandomizationAtConstruction() {
+        for (double factor : new double[] { Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY }) {
+            assertThatThrownBy(() -> IntervalFunction.ofRandomized(100, factor))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("randomizationFactor");
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialRandomBackoff(100, 2, factor))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("randomizationFactor");
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialRandomBackoff(100, 2, factor, 1000))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("randomizationFactor");
+        }
+    }
+
+    @Test
+    void cappedFactoriesShouldValidateInitialIntervalImmediately() {
+        for (long initial : new long[] { -1, 0 }) {
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialBackoff(initial, 2, 1000))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialRandomBackoff(initial, 2, 0.5, 1000))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialBackoff(Duration.ofMillis(initial), 2, Duration.ofSeconds(1)))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> IntervalFunction.ofExponentialRandomBackoff(Duration.ofMillis(initial), 2, 0.5, Duration.ofSeconds(1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void shouldPreservePositiveMultipliersAndCapsBelowInitialInterval() {
+        assertThat(IntervalFunction.ofExponentialBackoff(100, 0.5).apply(2)).isEqualTo(50L);
+        assertThat(IntervalFunction.ofExponentialBackoff(100, 1).apply(2)).isEqualTo(100L);
+        assertThat(IntervalFunction.ofExponentialBackoff(100, 2, 50).apply(1)).isEqualTo(50L);
+        assertThat(IntervalFunction.ofExponentialRandomBackoff(100, 2, 0, 50).apply(1)).isEqualTo(50L);
+    }
+
+    @Test
     void shouldRejectNonPositiveDuration() {
         final Duration negativeDuration = Duration.ofMillis(0);
         final Duration zeroDuration = Duration.ofMillis(0);

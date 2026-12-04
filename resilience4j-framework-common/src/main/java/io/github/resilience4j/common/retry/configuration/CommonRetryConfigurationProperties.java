@@ -24,8 +24,10 @@ import io.github.resilience4j.retry.RetryConfig;
 
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 
@@ -92,21 +94,64 @@ public class CommonRetryConfigurationProperties extends CommonProperties {
      */
     public RetryConfig createRetryConfig(@Nullable InstanceProperties instanceProperties,
         CompositeCustomizer<RetryConfigCustomizer> compositeRetryCustomizer, String instanceName) {
-        RetryConfig baseConfig = null;
+        return resolveRetryConfig(instanceProperties, compositeRetryCustomizer, instanceName,
+            new LinkedHashSet<>()).config();
+    }
+
+    private ResolvedRetryConfig resolveRetryConfig(@Nullable InstanceProperties instanceProperties,
+        CompositeCustomizer<RetryConfigCustomizer> compositeRetryCustomizer, String instanceName,
+        Set<String> path) {
+        ResolvedRetryConfig base = null;
+        String baseName = null;
         if (instanceProperties != null && StringUtils.isNotEmpty(instanceProperties.getBaseConfig())) {
-            InstanceProperties baseProperties = configs.get(instanceProperties.getBaseConfig());
-            if (baseProperties == null) {
-                throw new ConfigurationNotFoundException(instanceProperties.getBaseConfig());
-            }
-            ConfigUtils.mergePropertiesIfAny(baseProperties, instanceProperties);
-            baseConfig = createRetryConfig(baseProperties, compositeRetryCustomizer, instanceProperties.getBaseConfig());
+            baseName = instanceProperties.getBaseConfig();
         } else if (!instanceName.equals(DEFAULT) && configs.get(DEFAULT) != null) {
-            if (instanceProperties != null) {
-                ConfigUtils.mergePropertiesIfAny(configs.get(DEFAULT), instanceProperties);
-            }
-            baseConfig = createRetryConfig(configs.get(DEFAULT), compositeRetryCustomizer, DEFAULT);
+            baseName = DEFAULT;
         }
-        return buildConfig(baseConfig != null ? from(baseConfig) : custom(), instanceProperties, compositeRetryCustomizer, instanceName);
+        if (baseName != null) {
+            InstanceProperties baseProperties = configs.get(baseName);
+            if (baseProperties == null) {
+                throw new ConfigurationNotFoundException(baseName);
+            }
+            if (!path.add(baseName)) {
+                throw new IllegalArgumentException("Circular retry configuration: "
+                    + String.join(" -> ", path) + " -> " + baseName);
+            }
+            base = resolveRetryConfig(baseProperties, compositeRetryCustomizer, baseName, path);
+            path.remove(baseName);
+            if (instanceProperties != null && instanceProperties.getEventConsumerBufferSize() == null
+                && baseProperties.getEventConsumerBufferSize() != null) {
+                instanceProperties.setEventConsumerBufferSize(baseProperties.getEventConsumerBufferSize());
+            }
+        }
+        InstanceProperties intervalProperties = resolveIntervalProperties(
+            base != null ? base.intervalProperties() : new InstanceProperties(), instanceProperties);
+        RetryConfig config = buildConfig(base != null ? from(base.config()) : custom(),
+            instanceProperties, intervalProperties, compositeRetryCustomizer, instanceName);
+        return new ResolvedRetryConfig(config, intervalProperties);
+    }
+
+    // Keep delay parameters alongside the built config so child overrides can reuse inherited values.
+    private record ResolvedRetryConfig(RetryConfig config, InstanceProperties intervalProperties) {}
+
+    private InstanceProperties resolveIntervalProperties(InstanceProperties base,
+        @Nullable InstanceProperties properties) {
+        if (properties == null) {
+            return base;
+        }
+        InstanceProperties resolved = new InstanceProperties();
+        resolved.waitDuration = properties.waitDuration != null ? properties.waitDuration : base.waitDuration;
+        resolved.enableExponentialBackoff = properties.enableExponentialBackoff != null
+            ? properties.enableExponentialBackoff : base.enableExponentialBackoff;
+        resolved.enableRandomizedWait = properties.enableRandomizedWait != null
+            ? properties.enableRandomizedWait : base.enableRandomizedWait;
+        resolved.exponentialBackoffMultiplier = properties.exponentialBackoffMultiplier != null
+            ? properties.exponentialBackoffMultiplier : base.exponentialBackoffMultiplier;
+        resolved.randomizedWaitFactor = properties.randomizedWaitFactor != null
+            ? properties.randomizedWaitFactor : base.randomizedWaitFactor;
+        resolved.exponentialMaxWaitDuration = properties.exponentialMaxWaitDuration != null
+            ? properties.exponentialMaxWaitDuration : base.exponentialMaxWaitDuration;
+        return resolved;
     }
 
     /**
@@ -116,10 +161,16 @@ public class CommonRetryConfigurationProperties extends CommonProperties {
     @SuppressWarnings("unchecked")
     private RetryConfig buildConfig(RetryConfig.Builder builder,
                                     @Nullable InstanceProperties properties,
+                                    InstanceProperties intervalProperties,
                                     CompositeCustomizer<RetryConfigCustomizer> compositeRetryCustomizer,
                                     String backend) {
         if (properties != null) {
-            configureRetryIntervalFunction(properties, builder);
+            // Preserve an inherited custom function unless this level overrides the delay policy.
+            if (properties.waitDuration != null || properties.enableExponentialBackoff != null
+                || properties.enableRandomizedWait != null || properties.exponentialBackoffMultiplier != null
+                || properties.randomizedWaitFactor != null || properties.exponentialMaxWaitDuration != null) {
+                configureRetryIntervalFunction(intervalProperties, builder);
+            }
 
             if (properties.getMaxAttempts() != null && properties.getMaxAttempts() != 0) {
                 builder.maxAttempts(properties.getMaxAttempts());
@@ -173,64 +224,27 @@ public class CommonRetryConfigurationProperties extends CommonProperties {
      * @param builder    the retry config builder
      */
     private void configureRetryIntervalFunction(InstanceProperties properties, RetryConfig.Builder<Object> builder) {
-        // these take precedence over deprecated properties. Setting one or the other will still work.
-        Duration waitDuration = properties.getWaitDuration();
-        if (waitDuration != null && waitDuration.toMillis() >= 0) {
-            if (Boolean.TRUE.equals(properties.getEnableExponentialBackoff()) &&
-                Boolean.TRUE.equals(properties.getEnableRandomizedWait())) {
-                configureExponentialBackoffAndRandomizedWait(properties, builder);
-            } else if (Boolean.TRUE.equals(properties.getEnableExponentialBackoff())) {
-                configureExponentialBackoff(properties, builder);
-            } else if (Boolean.TRUE.equals(properties.getEnableRandomizedWait())) {
-                configureRandomizedWait(properties, builder);
-            } else {
-                builder.waitDuration(waitDuration);
-            }
-        }
-    }
-
-    private void configureExponentialBackoffAndRandomizedWait(InstanceProperties properties, RetryConfig.Builder<Object> builder) {
-        Duration waitDuration = properties.getWaitDuration();
-        Double backoffMultiplier = properties.getExponentialBackoffMultiplier();
-        Double randomizedWaitFactor = properties.getRandomizedWaitFactor();
-        Duration maxWaitDuration = properties.getExponentialMaxWaitDuration();
-        if (maxWaitDuration != null &&
-            randomizedWaitFactor != null &&
-            backoffMultiplier != null) {
-            withIntervalBiFunction(builder,
-                    IntervalFunction.ofExponentialRandomBackoff(waitDuration, backoffMultiplier, randomizedWaitFactor, maxWaitDuration));
-        } else if (randomizedWaitFactor != null &&
-            backoffMultiplier != null) {
-            withIntervalBiFunction(builder,
-                    IntervalFunction.ofExponentialRandomBackoff(waitDuration, backoffMultiplier, randomizedWaitFactor));
-        } else if (backoffMultiplier != null) {
-            withIntervalBiFunction(builder, IntervalFunction.ofExponentialRandomBackoff(waitDuration, backoffMultiplier));
+        Duration waitDuration = properties.getWaitDuration() != null
+            ? properties.getWaitDuration() : Duration.ofMillis(RetryConfig.DEFAULT_WAIT_DURATION);
+        double multiplier = properties.getExponentialBackoffMultiplier() != null
+            ? properties.getExponentialBackoffMultiplier() : IntervalFunction.DEFAULT_MULTIPLIER;
+        double factor = properties.getRandomizedWaitFactor() != null
+            ? properties.getRandomizedWaitFactor() : IntervalFunction.DEFAULT_RANDOMIZATION_FACTOR;
+        Duration maximum = properties.getExponentialMaxWaitDuration();
+        boolean exponential = Boolean.TRUE.equals(properties.getEnableExponentialBackoff());
+        boolean randomized = Boolean.TRUE.equals(properties.getEnableRandomizedWait());
+        if (exponential && randomized) {
+            withIntervalBiFunction(builder, maximum != null
+                ? IntervalFunction.ofExponentialRandomBackoff(waitDuration, multiplier, factor, maximum)
+                : IntervalFunction.ofExponentialRandomBackoff(waitDuration, multiplier, factor));
+        } else if (exponential) {
+            withIntervalBiFunction(builder, maximum != null
+                ? IntervalFunction.ofExponentialBackoff(waitDuration, multiplier, maximum)
+                : IntervalFunction.ofExponentialBackoff(waitDuration, multiplier));
+        } else if (randomized) {
+            withIntervalBiFunction(builder, IntervalFunction.ofRandomized(waitDuration, factor));
         } else {
-            withIntervalBiFunction(builder, IntervalFunction.ofExponentialRandomBackoff(waitDuration));
-        }
-    }
-
-    private void configureExponentialBackoff(InstanceProperties properties, RetryConfig.Builder<Object> builder) {
-        Duration waitDuration = properties.getWaitDuration();
-        Double backoffMultiplier = properties.getExponentialBackoffMultiplier();
-        Duration maxWaitDuration = properties.getExponentialMaxWaitDuration();
-        if (maxWaitDuration != null &&
-            backoffMultiplier != null) {
-            withIntervalBiFunction(builder, IntervalFunction.ofExponentialBackoff(waitDuration, backoffMultiplier, maxWaitDuration));
-        } else if (backoffMultiplier != null) {
-            withIntervalBiFunction(builder, IntervalFunction.ofExponentialBackoff(waitDuration, backoffMultiplier));
-        } else {
-            withIntervalBiFunction(builder, IntervalFunction.ofExponentialBackoff(waitDuration));
-        }
-    }
-
-    private void configureRandomizedWait(InstanceProperties properties, RetryConfig.Builder<Object> builder) {
-        Duration waitDuration = properties.getWaitDuration();
-        Double randomizedWaitFactor = properties.getRandomizedWaitFactor();
-        if (randomizedWaitFactor != null) {
-            withIntervalBiFunction(builder, IntervalFunction.ofRandomized(waitDuration, randomizedWaitFactor));
-        } else {
-            withIntervalBiFunction(builder, IntervalFunction.ofRandomized(waitDuration));
+            builder.waitDuration(waitDuration);
         }
     }
 
@@ -455,9 +469,10 @@ public class CommonRetryConfigurationProperties extends CommonProperties {
         }
 
         public InstanceProperties setExponentialBackoffMultiplier(Double exponentialBackoffMultiplier) {
-            if (exponentialBackoffMultiplier <= 0) {
+            Objects.requireNonNull(exponentialBackoffMultiplier, "exponentialBackoffMultiplier");
+            if (!Double.isFinite(exponentialBackoffMultiplier) || exponentialBackoffMultiplier <= 0) {
                 throw new IllegalArgumentException(
-                    "Illegal argument exponentialBackoffMultiplier: " + exponentialBackoffMultiplier + " is less or equal 0");
+                    "Illegal argument exponentialBackoffMultiplier: " + exponentialBackoffMultiplier + " must be finite and greater than 0");
             }
             this.exponentialBackoffMultiplier = exponentialBackoffMultiplier;
             return this;
@@ -493,7 +508,8 @@ public class CommonRetryConfigurationProperties extends CommonProperties {
         }
 
         public InstanceProperties setRandomizedWaitFactor(Double randomizedWaitFactor) {
-            if (randomizedWaitFactor < 0 || randomizedWaitFactor >= 1) {
+            Objects.requireNonNull(randomizedWaitFactor, "randomizedWaitFactor");
+            if (!Double.isFinite(randomizedWaitFactor) || randomizedWaitFactor < 0 || randomizedWaitFactor >= 1) {
                 throw new IllegalArgumentException(
                     "Illegal argument randomizedWaitFactor: " + randomizedWaitFactor + " is not in range [0..1)");
             }
