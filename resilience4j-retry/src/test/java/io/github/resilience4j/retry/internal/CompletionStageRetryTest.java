@@ -28,6 +28,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.*;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -40,8 +45,61 @@ import static org.mockito.BDDMockito.given;
 import static org.mockito.BDDMockito.then;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 
 class CompletionStageRetryTest {
+
+    @Test
+    void shouldScheduleJitteredExceptionAndResultRetriesWithoutDelayingInitialCall() {
+        for (boolean resultRetry : new boolean[] { false, true }) {
+            ScheduledExecutorService recordingScheduler = mock(ScheduledExecutorService.class);
+            List<Long> delays = new ArrayList<>();
+            List<Long> eventDelays = new ArrayList<>();
+            Queue<Runnable> pending = new ArrayDeque<>();
+            doAnswer(invocation -> {
+                pending.add(invocation.getArgument(0));
+                delays.add(invocation.getArgument(1));
+                return mock(ScheduledFuture.class);
+            }).when(recordingScheduler).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+            Retry retry = Retry.of("jitter", RetryConfig.<String>custom().maxAttempts(3)
+                .waitDuration(Duration.ofMillis(100)).enableJitter(true)
+                .maxJitterDuration(Duration.ofMillis(20)).retryOnResult("retry"::equals).build());
+            retry.getEventPublisher().onRetry(event -> eventDelays.add(event.getWaitInterval().toMillis()));
+            AtomicInteger attempts = new AtomicInteger();
+            CompletionStage<String> stage = retry.executeCompletionStage(recordingScheduler, () -> {
+                if (attempts.incrementAndGet() == 3) {
+                    return completedFuture("done");
+                }
+                return resultRetry ? completedFuture("retry")
+                    : CompletableFuture.failedFuture(new IllegalStateException("retry"));
+            });
+            assertThat(attempts).hasValue(1);
+            assertThat(pending).hasSize(1);
+            assertThat(stage.toCompletableFuture()).isNotDone();
+            pending.remove().run();
+            assertThat(attempts).hasValue(2);
+            pending.remove().run();
+            assertThat(stage.toCompletableFuture().join()).isEqualTo("done");
+            assertThat(delays).hasSize(2).allSatisfy(delay -> assertThat(delay).isBetween(100L, 120L));
+            assertThat(eventDelays).containsExactlyElementsOf(delays);
+            assertThat(pending).isEmpty();
+        }
+    }
+
+    @Test
+    void jitterShouldNotScheduleAnAttemptAfterRetriesAreExhausted() {
+        ScheduledExecutorService unusedScheduler = mock(ScheduledExecutorService.class);
+        Retry retry = Retry.of("exhausted", RetryConfig.custom().maxAttempts(1)
+            .intervalFunction(attempt -> { throw new AssertionError("No retry interval should be calculated"); })
+            .enableJitter(true).maxJitterDuration(Duration.ofMillis(20)).build());
+        CompletionStage<String> stage = retry.executeCompletionStage(unusedScheduler,
+            () -> CompletableFuture.failedFuture(new IllegalStateException("failed")));
+        assertThat(stage.toCompletableFuture()).isCompletedExceptionally();
+        org.mockito.Mockito.verifyNoInteractions(unusedScheduler);
+    }
 
     private AsyncHelloWorldService helloWorldService;
     private ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();

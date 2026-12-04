@@ -49,6 +49,8 @@ public class CommonsConfigurationRetryConfiguration extends CommonRetryConfigura
     private static final String ENABLE_RANDOMIZED_WAIT = "enableRandomizedWait";
     private static final String RANDOMIZED_WAIT_FACTOR = "randomizedWaitFactor";
     private static final String FAIL_AFTER_MAX_ATTEMPTS = "failAfterMaxAttempts";
+    private static final String ENABLE_JITTER = "enableJitter";
+    private static final String MAX_JITTER_DURATION = "maxJitterDuration";
     private CommonsConfigurationRetryConfiguration(){
     }
 
@@ -133,6 +135,12 @@ public class CommonsConfigurationRetryConfiguration extends CommonRetryConfigura
         }
         if(configuration.containsKey(FAIL_AFTER_MAX_ATTEMPTS)){
             instanceProperties.setFailAfterMaxAttempts(configuration.getBoolean(FAIL_AFTER_MAX_ATTEMPTS));
+        }
+        if (configuration.containsKey(ENABLE_JITTER)) {
+            instanceProperties.setEnableJitter(configuration.getBoolean(ENABLE_JITTER));
+        }
+        if (configuration.containsKey(MAX_JITTER_DURATION)) {
+            instanceProperties.setMaxJitterDuration(configuration.getDuration(MAX_JITTER_DURATION));
         }
         return instanceProperties;
     };

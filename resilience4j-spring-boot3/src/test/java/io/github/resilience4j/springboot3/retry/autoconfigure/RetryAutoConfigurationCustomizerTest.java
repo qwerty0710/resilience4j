@@ -38,6 +38,29 @@ class RetryAutoConfigurationCustomizerTest {
         );
 
     @Test
+    void shouldBindAdditiveJitterAndItsInheritedMaximum() {
+        contextRunner.withPropertyValues(
+            "resilience4j.retry.configs.sharedConfig.maxJitterDuration: 200ms",
+            "resilience4j.retry.instances.jittered.baseConfig: sharedConfig",
+            "resilience4j.retry.instances.jittered.enableJitter: true"
+        ).run(context -> {
+            assertThat(context).hasNotFailed();
+            RetryConfig config = context.getBean(RetryRegistry.class).retry("jittered").getRetryConfig();
+            assertThat(config.isJitterEnabled()).isTrue();
+            assertThat(config.getMaxJitterDuration()).isEqualTo(Duration.ofMillis(200));
+            assertThat(config.getIntervalBiFunction().apply(1, null)).isBetween(20L, 220L);
+        });
+    }
+
+    @Test
+    void shouldFailStartupWhenJitterIsEnabledWithoutMaximum() {
+        contextRunner.withPropertyValues("resilience4j.retry.instances.jittered.enableJitter: true")
+            .run(context -> assertThat(context).hasFailed().getFailure()
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasStackTraceContaining("maxJitterDuration"));
+    }
+
+    @Test
     void testUserConfigShouldBeAbleToProvideCustomizers() {
         // Given
         contextRunner.withUserConfiguration(CustomizerConfiguration.class)

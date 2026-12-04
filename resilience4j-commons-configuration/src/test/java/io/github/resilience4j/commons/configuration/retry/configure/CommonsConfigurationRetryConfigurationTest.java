@@ -17,6 +17,8 @@
 package io.github.resilience4j.commons.configuration.retry.configure;
 
 import io.github.resilience4j.common.retry.configuration.CommonRetryConfigurationProperties;
+import io.github.resilience4j.common.CompositeCustomizer;
+import io.github.resilience4j.retry.RetryConfig;
 import io.github.resilience4j.commons.configuration.dummy.DummyIgnoredException;
 import io.github.resilience4j.commons.configuration.dummy.DummyPredicateObject;
 import io.github.resilience4j.commons.configuration.dummy.DummyPredicateThrowable;
@@ -30,11 +32,28 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Map;
+import java.util.List;
 import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CommonsConfigurationRetryConfigurationTest {
+
+    @Test
+    void shouldParseAdditiveJitterAndRequireMaximumWhenEnabled() {
+        PropertiesConfiguration source = new PropertiesConfiguration();
+        source.setProperty("resilience4j.retry.instances.service.enableJitter", true);
+        CommonsConfigurationRetryConfiguration properties = CommonsConfigurationRetryConfiguration.of(source);
+        assertThatThrownBy(() -> properties.createRetryConfig("service", new CompositeCustomizer<>(List.of())))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("maxJitterDuration");
+        source.setProperty("resilience4j.retry.instances.service.maxJitterDuration", "PT0.2S");
+        RetryConfig config = CommonsConfigurationRetryConfiguration.of(source)
+            .createRetryConfig("service", new CompositeCustomizer<>(List.of()));
+        assertThat(config.isJitterEnabled()).isTrue();
+        assertThat(config.getMaxJitterDuration()).isEqualTo(Duration.ofMillis(200));
+        assertThat(config.getIntervalBiFunction().apply(1, null)).isBetween(500L, 700L);
+    }
 
     @Test
     void fromPropertiesFile() throws Exception {

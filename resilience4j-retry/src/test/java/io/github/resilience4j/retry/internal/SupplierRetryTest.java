@@ -35,6 +35,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.Callable;
+import java.time.Duration;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -56,6 +57,33 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 
 class SupplierRetryTest {
+
+    @Test
+    void shouldAddJitterToSynchronousExceptionAndResultRetries() {
+        for (boolean resultRetry : new boolean[] { false, true }) {
+            sleptTime = 0;
+            AtomicInteger attempts = new AtomicInteger();
+            Retry retry = Retry.of("jitter", RetryConfig.<String>custom().maxAttempts(3)
+                .waitDuration(Duration.ofMillis(100)).enableJitter(true)
+                .maxJitterDuration(Duration.ofMillis(20)).retryOnResult("retry"::equals).build());
+            String result = retry.executeSupplier(() -> {
+                int attempt = attempts.incrementAndGet();
+                if (attempt == 1) {
+                    assertThat(sleptTime).isZero();
+                }
+                if (attempt == 3) {
+                    return "done";
+                }
+                if (resultRetry) {
+                    return "retry";
+                }
+                throw new IllegalStateException("retry");
+            });
+            assertThat(result).isEqualTo("done");
+            assertThat(attempts).hasValue(3);
+            assertThat(sleptTime).isBetween(200L, 240L);
+        }
+    }
 
     private ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
     private HelloWorldService helloWorldService;

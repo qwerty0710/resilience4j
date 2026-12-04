@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -33,6 +34,113 @@ import static org.assertj.core.api.BDDAssertions.then;
 class RetryConfigBuilderTest {
 
     private static final Predicate<Throwable> TEST_PREDICATE = e -> "test".equals(e.getMessage());
+
+    @Test
+    void jitterShouldBeDisabledByDefaultAndMaximumAloneShouldNotEnableIt() {
+        RetryConfig defaults = RetryConfig.ofDefaults();
+        assertThat(defaults.isJitterEnabled()).isFalse();
+        assertThat(defaults.getMaxJitterDuration()).isNull();
+        RetryConfig config = RetryConfig.custom().waitDuration(Duration.ofMillis(100))
+            .maxJitterDuration(Duration.ofMillis(20)).build();
+        assertThat(config.isJitterEnabled()).isFalse();
+        assertThat(config.getIntervalBiFunction().apply(1, null)).isEqualTo(100L);
+    }
+
+    @Test
+    void enablingJitterShouldRequireMaximumAtBuildTime() {
+        assertThatThrownBy(() -> RetryConfig.custom().enableJitter(true).build())
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("maxJitterDuration");
+        assertThat(RetryConfig.custom().enableJitter(true).maxJitterDuration(Duration.ofMillis(20))
+            .build().isJitterEnabled()).isTrue();
+        assertThat(RetryConfig.custom().maxJitterDuration(Duration.ofMillis(20)).enableJitter(true)
+            .build().isJitterEnabled()).isTrue();
+        assertThat(RetryConfig.custom().enableJitter(true).enableJitter(false).build().isJitterEnabled()).isFalse();
+    }
+
+    @Test
+    void jitterMaximumShouldBeValidatedEvenWhenDisabled() {
+        for (Duration maximum : new Duration[] { Duration.ZERO, Duration.ofMillis(-1),
+            Duration.ofNanos(-1), Duration.ofNanos(999999), Duration.ofSeconds(Long.MAX_VALUE) }) {
+            assertThatThrownBy(() -> RetryConfig.custom().maxJitterDuration(maximum))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("maxJitterDuration");
+        }
+        assertThatThrownBy(() -> RetryConfig.custom().maxJitterDuration(null))
+            .isInstanceOf(NullPointerException.class).hasMessage("maxJitterDuration");
+    }
+
+    @Test
+    void jitterShouldAddToFixedAndCustomIntervalsWithoutReducingThem() {
+        for (RetryConfig config : new RetryConfig[] {
+            RetryConfig.custom().waitDuration(Duration.ofMillis(100)).enableJitter(true)
+                .maxJitterDuration(Duration.ofMillis(20)).build(),
+            RetryConfig.custom().intervalFunction(attempt -> 100L).enableJitter(true)
+                .maxJitterDuration(Duration.ofMillis(20)).build(),
+            RetryConfig.custom().intervalBiFunction((attempt, result) -> 100L).enableJitter(true)
+                .maxJitterDuration(Duration.ofMillis(20)).build() }) {
+            for (int i = 0; i < 100; i++) {
+                assertThat(config.getIntervalBiFunction().apply(1, null)).isBetween(100L, 120L);
+                if (config.getIntervalFunction() != null) {
+                    assertThat(config.getIntervalFunction().apply(1)).isBetween(100L, 120L);
+                }
+            }
+        }
+    }
+
+    @Test
+    void jitterShouldApplyAfterTheBackoffCap() {
+        RetryConfig config = RetryConfig.custom()
+            .intervalFunction(IntervalFunction.ofExponentialBackoff(100, 2, 200))
+            .enableJitter(true).maxJitterDuration(Duration.ofMillis(20)).build();
+        for (int i = 0; i < 100; i++) {
+            assertThat(config.getIntervalBiFunction().apply(1, null)).isBetween(100L, 120L);
+            assertThat(config.getIntervalBiFunction().apply(5, null)).isBetween(200L, 220L);
+        }
+    }
+
+    @Test
+    void jitterCopiesShouldRetainRawIntervalsAndAllowDisablingOrReplacingMaximum() {
+        for (RetryConfig original : new RetryConfig[] {
+            RetryConfig.custom().intervalFunction(attempt -> 100L).enableJitter(true)
+                .maxJitterDuration(Duration.ofMillis(20)).build(),
+            RetryConfig.custom().intervalBiFunction((attempt, result) -> 100L).enableJitter(true)
+                .maxJitterDuration(Duration.ofMillis(20)).build() }) {
+            RetryConfig copy = RetryConfig.from(RetryConfig.from(original).build()).build();
+            assertThat(copy.isJitterEnabled()).isTrue();
+            assertThat(copy.getMaxJitterDuration()).isEqualTo(Duration.ofMillis(20));
+            assertThat(RetryConfig.from(copy).enableJitter(false).build()
+                .getIntervalBiFunction().apply(1, null)).isEqualTo(100L);
+            RetryConfig replaced = RetryConfig.from(copy).maxJitterDuration(Duration.ofMillis(1)).build();
+            for (int i = 0; i < 100; i++) {
+                assertThat(replaced.getIntervalBiFunction().apply(1, null)).isBetween(100L, 101L);
+            }
+        }
+    }
+
+    @Test
+    void jitterShouldPreserveStopValuesAndAvoidOverflow() {
+        RetryConfig stopped = RetryConfig.custom().intervalFunction(attempt -> -1L)
+            .enableJitter(true).maxJitterDuration(Duration.ofMillis(20)).build();
+        assertThat(stopped.getIntervalBiFunction().apply(1, null)).isEqualTo(-1L);
+        assertThat(stopped.getIntervalFunction().apply(1)).isEqualTo(-1L);
+        RetryConfig large = RetryConfig.custom().intervalFunction(attempt -> Long.MAX_VALUE)
+            .enableJitter(true).maxJitterDuration(Duration.ofMillis(Long.MAX_VALUE)).build();
+        assertThat(large.getIntervalBiFunction().apply(1, null)).isEqualTo(Long.MAX_VALUE);
+        assertThat(large.getIntervalFunction().apply(1)).isEqualTo(Long.MAX_VALUE);
+        RetryConfig zero = RetryConfig.from(large).waitDuration(Duration.ZERO).build();
+        assertThat(zero.getIntervalBiFunction().apply(1, null)).isNotNegative();
+    }
+
+    @Test
+    void callersShouldBeAbleToShareAJitteredConfigurationConcurrently() {
+        RetryConfig config = RetryConfig.custom().waitDuration(Duration.ofMillis(100))
+            .enableJitter(true).maxJitterDuration(Duration.ofMillis(20)).build();
+        IntervalBiFunction<Object> interval = config.getIntervalBiFunction();
+        long[] delays = IntStream.range(0, 1000).parallel().mapToLong(i -> interval.apply(1, null)).toArray();
+        for (long delay : delays) {
+            assertThat(delay).isBetween(100L, 120L);
+        }
+        assertThat(config.toString()).contains("jitterEnabled=true", "maxJitterDuration=PT0.02S");
+    }
 
     @Test
     void zeroMaxAttemptsShouldFail() {

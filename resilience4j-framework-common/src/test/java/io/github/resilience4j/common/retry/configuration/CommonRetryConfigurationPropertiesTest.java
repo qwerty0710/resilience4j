@@ -35,6 +35,52 @@ import java.util.function.Consumer;
 class CommonRetryConfigurationPropertiesTest {
 
     @Test
+    void jitterShouldInheritMaximumAndAllowExplicitDisabling() {
+        CommonRetryConfigurationProperties properties = new CommonRetryConfigurationProperties();
+        properties.getConfigs().put("default", new InstanceProperties().setWaitDuration(Duration.ofMillis(100))
+            .setMaxJitterDuration(Duration.ofMillis(20)));
+        InstanceProperties instance = new InstanceProperties().setEnableJitter(true);
+        RetryConfig enabled = createConfig(properties, instance);
+        assertThat(enabled.isJitterEnabled()).isTrue();
+        assertThat(enabled.getMaxJitterDuration()).isEqualTo(Duration.ofMillis(20));
+        assertThat(enabled.getIntervalBiFunction().apply(1, null)).isBetween(100L, 120L);
+        properties.getConfigs().put("base", new InstanceProperties().setEnableJitter(true));
+        instance.setBaseConfig("base").setMaxJitterDuration(Duration.ofMillis(5));
+        assertThat(createConfig(properties, instance).getMaxJitterDuration()).isEqualTo(Duration.ofMillis(5));
+        instance.setEnableJitter(false);
+        assertThat(createConfig(properties, instance).getIntervalBiFunction().apply(1, null)).isEqualTo(100L);
+    }
+
+    @Test
+    void jitterShouldRequireMaximumAndValidateSuppliedDurations() {
+        CommonRetryConfigurationProperties properties = new CommonRetryConfigurationProperties();
+        assertThatThrownBy(() -> createConfig(properties, new InstanceProperties().setEnableJitter(true)))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("maxJitterDuration");
+        for (Duration maximum : new Duration[] { Duration.ZERO, Duration.ofNanos(-1),
+            Duration.ofNanos(999999), Duration.ofSeconds(Long.MAX_VALUE) }) {
+            assertThatThrownBy(() -> new InstanceProperties().setMaxJitterDuration(maximum))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("maxJitterDuration");
+        }
+        assertThatThrownBy(() -> new InstanceProperties().setMaxJitterDuration(null))
+            .isInstanceOf(NullPointerException.class).hasMessage("maxJitterDuration");
+    }
+
+    @Test
+    void jitterShouldPreserveCustomPoliciesAndAllowCustomizerOverrides() {
+        CommonRetryConfigurationProperties properties = new CommonRetryConfigurationProperties();
+        InstanceProperties base = new InstanceProperties();
+        base.setIntervalBiFunction(FixedInterval.class);
+        properties.getConfigs().put("base", base);
+        InstanceProperties instance = new InstanceProperties().setBaseConfig("base").setEnableJitter(true)
+            .setMaxJitterDuration(Duration.ofMillis(20));
+        assertThat(createConfig(properties, instance).getIntervalBiFunction().apply(1, null)).isBetween(42L, 62L);
+        RetryConfig disabled = properties.createRetryConfig("service", new CompositeCustomizer<>(List.of(
+            RetryConfigCustomizer.of("service", builder -> builder.enableJitter(false)))));
+        assertThat(disabled.isJitterEnabled()).isFalse();
+        assertThat(disabled.getIntervalBiFunction().apply(1, null)).isEqualTo(42L);
+    }
+
+    @Test
     void shouldRejectNonFiniteNumericProperties() {
         InstanceProperties properties = new InstanceProperties();
         for (double value : new double[] { Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY }) {
@@ -137,7 +183,9 @@ class CommonRetryConfigurationPropertiesTest {
     @Test
     void shouldPreserveCustomFunctionPrecedenceAndAllowChildDelayOverrides() {
         CommonRetryConfigurationProperties properties = new CommonRetryConfigurationProperties();
-        properties.getConfigs().put("base", new InstanceProperties().setIntervalBiFunction(FixedInterval.class));
+        InstanceProperties base = new InstanceProperties();
+        base.setIntervalBiFunction(FixedInterval.class);
+        properties.getConfigs().put("base", base);
         InstanceProperties instance = new InstanceProperties().setBaseConfig("base");
         assertThat(createConfig(properties, instance).getIntervalBiFunction().apply(1, null)).isEqualTo(42L);
         instance.setWaitDuration(Duration.ofMillis(100));

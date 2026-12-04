@@ -27,7 +27,9 @@ import io.github.resilience4j.core.predicate.PredicateCreator;
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -60,6 +62,9 @@ public class RetryConfig implements Serializable {
     private int maxAttempts = DEFAULT_MAX_ATTEMPTS;
     private boolean failAfterMaxAttempts = false;
     private boolean writableStackTraceEnabled = true;
+    private boolean jitterEnabled = false;
+    @Nullable
+    private Duration maxJitterDuration;
 
     @Nullable
     private transient IntervalFunction intervalFunction;
@@ -117,12 +122,31 @@ public class RetryConfig implements Serializable {
     }
 
     /**
+     * @return whether an independent extra random delay is added to each scheduled retry
+     */
+    public boolean isJitterEnabled() {
+        return jitterEnabled;
+    }
+
+    /**
+     * @return the inclusive maximum extra delay, or null if it has not been configured
+     */
+    @Nullable
+    public Duration getMaxJitterDuration() {
+        return maxJitterDuration;
+    }
+
+    /**
      * Use {@link RetryConfig#intervalBiFunction} instead, this method is kept for backwards compatibility
      */
     @Nullable
     @Deprecated
     public Function<Integer, Long> getIntervalFunction() {
-        return intervalFunction;
+        if (!jitterEnabled || intervalFunction == null) {
+            return intervalFunction;
+        }
+        long maximum = maxJitterDuration.toMillis();
+        return attempt -> addJitter(intervalFunction.apply(attempt), maximum);
     }
 
     /**
@@ -133,7 +157,21 @@ public class RetryConfig implements Serializable {
      */
     @SuppressWarnings("unchecked")
     public <T> IntervalBiFunction<T> getIntervalBiFunction() {
-        return intervalBiFunction;
+        if (!jitterEnabled) {
+            return intervalBiFunction;
+        }
+        long maximum = maxJitterDuration.toMillis();
+        return (attempt, either) -> addJitter((Long) intervalBiFunction.apply(attempt, either), maximum);
+    }
+
+    private static long addJitter(long interval, long maximum) {
+        if (interval < 0) {
+            return interval;
+        }
+        // Avoid overflowing the exclusive bound when the configured maximum is Long.MAX_VALUE.
+        long extra = maximum == Long.MAX_VALUE ? ThreadLocalRandom.current().nextLong() >>> 1
+            : ThreadLocalRandom.current().nextLong(maximum + 1);
+        return interval > Long.MAX_VALUE - extra ? Long.MAX_VALUE : interval + extra;
     }
 
     public Predicate<Throwable> getExceptionPredicate() {
@@ -169,6 +207,8 @@ public class RetryConfig implements Serializable {
             "maxAttempts=" + maxAttempts +
             ", failAfterMaxAttempts=" + failAfterMaxAttempts +
             ", writableStackTraceEnabled=" + writableStackTraceEnabled +
+            ", jitterEnabled=" + jitterEnabled +
+            ", maxJitterDuration=" + maxJitterDuration +
             ", intervalFunction=" + intervalFunction +
             ", retryOnExceptionPredicate=" + retryOnExceptionPredicate +
             ", retryOnResultPredicate=" + retryOnResultPredicate +
@@ -184,6 +224,9 @@ public class RetryConfig implements Serializable {
         private int maxAttempts = DEFAULT_MAX_ATTEMPTS;
         private boolean failAfterMaxAttempts = false;
         private boolean writableStackTraceEnabled = true;
+        private boolean jitterEnabled = false;
+        @Nullable
+        private Duration maxJitterDuration;
 
         @Nullable
         private IntervalFunction intervalFunction;
@@ -215,6 +258,8 @@ public class RetryConfig implements Serializable {
             this.consumeResultBeforeRetryAttempt = baseConfig.consumeResultBeforeRetryAttempt;
             this.failAfterMaxAttempts = baseConfig.failAfterMaxAttempts;
             this.writableStackTraceEnabled = baseConfig.writableStackTraceEnabled;
+            this.jitterEnabled = baseConfig.jitterEnabled;
+            this.maxJitterDuration = baseConfig.maxJitterDuration;
             this.retryExceptions = baseConfig.retryExceptions;
             this.ignoreExceptions = baseConfig.ignoreExceptions;
             if (baseConfig.intervalFunction != null) {
@@ -240,6 +285,41 @@ public class RetryConfig implements Serializable {
                 throw new IllegalArgumentException(
                     "waitDuration must be a positive value");
             }
+            return this;
+        }
+
+        /**
+         * Adds an independent random delay between zero and {@link #maxJitterDuration(Duration)}
+         * to every scheduled retry, after the existing interval policy and its cap. Disabled by
+         * default. This does not delay the initial call or change request execution timeouts.
+         *
+         * @param enabled whether additive jitter is enabled
+         * @return the RetryConfig.Builder
+         */
+        public Builder<T> enableJitter(boolean enabled) {
+            this.jitterEnabled = enabled;
+            return this;
+        }
+
+        /**
+         * Sets the inclusive maximum extra jitter. Required when jitter is enabled. Supplying a
+         * maximum alone does not enable jitter. Durations are converted to whole milliseconds.
+         *
+         * @param maximum maximum extra delay, at least one millisecond and representable in milliseconds
+         * @return the RetryConfig.Builder
+         */
+        public Builder<T> maxJitterDuration(Duration maximum) {
+            Objects.requireNonNull(maximum, "maxJitterDuration");
+            long millis;
+            try {
+                millis = maximum.toMillis();
+            } catch (ArithmeticException exception) {
+                throw new IllegalArgumentException("maxJitterDuration must be representable in milliseconds", exception);
+            }
+            if (millis < 1) {
+                throw new IllegalArgumentException("maxJitterDuration must be at least 1 millisecond");
+            }
+            this.maxJitterDuration = maximum;
             return this;
         }
 
@@ -381,6 +461,9 @@ public class RetryConfig implements Serializable {
         }
 
         public RetryConfig build() {
+            if (jitterEnabled && maxJitterDuration == null) {
+                throw new IllegalArgumentException("maxJitterDuration must be provided when jitter is enabled");
+            }
             if (intervalFunction != null && intervalBiFunction != null) {
                 throw new IllegalStateException("The intervalFunction was configured twice which could result in an" +
                     " undesired state. Please use either intervalFunction or intervalBiFunction.");
@@ -389,6 +472,8 @@ public class RetryConfig implements Serializable {
             config.maxAttempts = maxAttempts;
             config.failAfterMaxAttempts = failAfterMaxAttempts;
             config.writableStackTraceEnabled = writableStackTraceEnabled;
+            config.jitterEnabled = jitterEnabled;
+            config.maxJitterDuration = maxJitterDuration;
             config.retryOnExceptionPredicate = retryOnExceptionPredicate;
             config.retryOnResultPredicate = retryOnResultPredicate;
             config.consumeResultBeforeRetryAttempt = consumeResultBeforeRetryAttempt;

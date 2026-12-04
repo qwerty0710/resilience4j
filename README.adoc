@@ -456,6 +456,62 @@ String result = Try.ofSupplier(decoratedSupplier)
 String result = circuitBreaker.executeSupplier(backendService::doSomething);
 ----
 
+==== Retry jitter for concurrent traffic
+
+When many concurrent requests fail together, a fixed retry delay can make them retry together.
+Additive jitter spreads those retries by adding a fresh random delay to each scheduled retry:
+`actual delay = existing retry delay + random(0, maxJitterDuration)`.
+Both endpoints of the extra delay are inclusive, in whole milliseconds.
+
+[source,java]
+----
+RetryConfig config = RetryConfig.custom()
+    .maxAttempts(4)
+    .intervalFunction(IntervalFunction.ofExponentialBackoff(
+        Duration.ofMillis(500), 2.0, Duration.ofSeconds(2)))
+    .enableJitter(true)
+    .maxJitterDuration(Duration.ofMillis(200))
+    .build();
+Retry retry = Retry.of("paymentService", config);
+----
+
+The first retry waits between 500 and 700 ms, the next between 1000 and 1200 ms,
+and retries at the backoff cap wait between 2000 and 2200 ms.
+The initial call runs immediately. Jitter applies after retryable exceptions and results selected by
+`retryOnResult`; it does not change request execution timeouts or the maximum number of attempts.
+
+The equivalent Spring Boot configuration is:
+
+[source,yaml]
+----
+resilience4j:
+  retry:
+    instances:
+      paymentService:
+        maxAttempts: 4
+        waitDuration: 500ms
+        enableExponentialBackoff: true
+        exponentialBackoffMultiplier: 2
+        exponentialMaxWaitDuration: 2s
+        enableJitter: true
+        maxJitterDuration: 200ms
+----
+
+Jitter is disabled by default. Enabling it requires an explicit or inherited `maxJitterDuration`
+of at least one millisecond, representable as a millisecond `long`; invalid settings fail during
+configuration. Supplying a maximum alone does not enable jitter. A child configuration can override
+the maximum or disable inherited jitter with `enableJitter: false`.
+
+Unlike `enableRandomizedWait`, which varies the underlying interval around its backoff value,
+additive jitter only adds time to that interval. Both options can be combined; additive jitter is
+applied last, including after the backoff cap. Custom interval functions are supported too.
+Delays saturate at `Long.MAX_VALUE` milliseconds if adding jitter would overflow.
+
+Concurrent callers can share a Retry instance: each retry samples independently without shared
+mutable random state. Jitter spreads retry traffic; use a Bulkhead or RateLimiter when you also
+need to bound concurrency or request rate. Synchronous retries still wait on the calling thread;
+CompletionStage and reactive integrations use their existing scheduling mechanisms.
+
 ==== CircuitBreaker and RxJava2
 
 The following example shows how to decorate an Observable by using the custom RxJava operator.

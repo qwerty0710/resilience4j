@@ -209,6 +209,12 @@ public class CommonRetryConfigurationProperties extends CommonProperties {
             if(properties.getFailAfterMaxAttempts() != null) {
                 builder.failAfterMaxAttempts(properties.getFailAfterMaxAttempts());
             }
+            if (properties.getEnableJitter() != null) {
+                builder.enableJitter(properties.getEnableJitter());
+            }
+            if (properties.getMaxJitterDuration() != null) {
+                builder.maxJitterDuration(properties.getMaxJitterDuration());
+            }
         }
 
         compositeRetryCustomizer.getCustomizer(backend)
@@ -335,6 +341,12 @@ public class CommonRetryConfigurationProperties extends CommonProperties {
          * randomized delay factor value
          */
         private Double randomizedWaitFactor;
+
+        @Nullable
+        private Boolean enableJitter;
+
+        @Nullable
+        private Duration maxJitterDuration;
 
         /**
          * flag to enable explicit MaxRetriesExceededException to be thrown when max retries are exceeded
@@ -514,6 +526,28 @@ public class CommonRetryConfigurationProperties extends CommonProperties {
                     "Illegal argument randomizedWaitFactor: " + randomizedWaitFactor + " is not in range [0..1)");
             }
             this.randomizedWaitFactor = randomizedWaitFactor;
+            return this;
+        }
+
+        @Nullable
+        public Boolean getEnableJitter() {
+            return enableJitter;
+        }
+
+        public InstanceProperties setEnableJitter(Boolean enableJitter) {
+            this.enableJitter = enableJitter;
+            return this;
+        }
+
+        @Nullable
+        public Duration getMaxJitterDuration() {
+            return maxJitterDuration;
+        }
+
+        public InstanceProperties setMaxJitterDuration(Duration maxJitterDuration) {
+            // Reuse core validation, including millisecond precision and overflow checks.
+            RetryConfig.custom().maxJitterDuration(maxJitterDuration);
+            this.maxJitterDuration = maxJitterDuration;
             return this;
         }
 
